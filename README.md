@@ -62,6 +62,98 @@ Open [Prompt Duel](http://127.0.0.1:3000). The page calls the API at `http://127
 
 **History.** A saved duel can be reviewed on the cards or loaded back into the editors. History is kept in this browser and is written only after a vote.
 
+## How the parts connect
+
+The page, the API, and Ollama stay on this machine. The page never talks to the model directly.
+
+```mermaid
+flowchart LR
+  page["Next.js page :3000"]
+  api["FastAPI :8000"]
+  lock["One generation lock"]
+  model["Ollama :11434"]
+  history["Browser history"]
+
+  page -->|"GET /api/status"| api
+  page -->|"POST /api/duel as SSE"| api
+  api --> lock
+  lock -->|"POST /api/chat"| model
+  page -->|"Save after a vote"| history
+```
+
+**Page.** Presets, the task, both prompts, the two answer cards, the vote, and the history dialog. It reads status on load and streams a duel with `fetch`. Prompt names stay off the cards until you vote.
+
+**API.** One worker. It checks the task and both prompts, checks that Ollama is up and the model is installed, then assigns Prompt A and Prompt B to Left and Right at random. That assignment is withheld until the last event.
+
+**Lock.** One generation at a time, including duels from other tabs. The timer for a side starts after the lock is acquired, so waiting in the queue is not part of time to first token or total time.
+
+**Ollama.** Both sides use the same model and the same options. The side's prompt is the system message. The shared task is the user message.
+
+**History.** `localStorage` under `prompt-duel.history`, newest first, capped at 30. A duel is stored only after a vote.
+
+### One duel
+
+```mermaid
+flowchart TD
+  fill["Fill the task and both prompts"] --> run["Run duel"]
+  run --> post["Page posts that snapshot"]
+  post --> fields{"Task and both prompts present?"}
+  fields -->|No| stay["Editors stay. A banner says what is missing."]
+  fields -->|Yes| ready{"Ollama up and model installed?"}
+  ready -->|No| banner["A banner names the problem. Nothing is saved."]
+  ready -->|Yes| assign["API assigns A and B to Left and Right"]
+  assign --> left["Generate Left behind the lock"]
+  left --> right["Generate Right behind the lock"]
+  right --> complete["Last event sends the assignment"]
+  complete --> hidden["Cards stay unlabeled"]
+  hidden --> vote["Vote Left, Tie, or Right"]
+  vote --> reveal["Labels, timings, and Your pick appear together"]
+  reveal --> save["The vote is written to history"]
+```
+
+**Left, then Right.** The API always generates the left card first, then the right card. Each side emits `run_start`, then `text_delta` chunks, then `run_complete` with both timings. If that side fails, it emits `run_failure` instead, and the other side still runs.
+
+**Reveal.** `duel_complete` carries the model name and which card is Prompt A. The page holds those facts until the vote, then shows them with the timings and Your pick. A tie shows both prompts and both timings, with no Your pick.
+
+**A stream that stops early.** If the browser loses the connection before `duel_complete`, the text already received stays on the cards, voting is disabled, and Retry posts the same snapshot again. That duel is not saved.
+
+### Events on the wire
+
+```mermaid
+sequenceDiagram
+  participant Page
+  participant API
+  participant Lock
+  participant Ollama
+
+  Page->>API: GET /api/status
+  API->>Ollama: Is the model installed?
+  Ollama-->>API: Reachable and installed
+  API-->>Page: Model name for the header
+
+  Page->>API: POST /api/duel
+  API->>Lock: Acquire for Left
+  API-->>Page: run_start left
+  API->>Ollama: Stream the left prompt and the task
+  Ollama-->>API: Token chunks
+  API-->>Page: text_delta left
+  Ollama-->>API: done
+  API-->>Page: run_complete left
+  API->>Lock: Release
+
+  API->>Lock: Acquire for Right
+  API-->>Page: run_start right
+  API->>Ollama: Stream the right prompt and the same task
+  Ollama-->>API: Token chunks, then done
+  API-->>Page: text_delta right, then run_complete right
+  API->>Lock: Release
+
+  API-->>Page: duel_complete with the A and B assignment
+  Page->>Page: Vote, then save history
+```
+
+The page buffers SSE until it has a whole `data:` frame, so an event split across two reads still parses. Status and the duel call go straight to the API. A Next.js rewrite is not in the path, because it can buffer the stream.
+
 ## Stack
 
 | Area | Tools |
